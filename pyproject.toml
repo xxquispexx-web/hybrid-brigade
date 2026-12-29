@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hybrid-brigade"
+version = "1.0.0"
+description = "Zero-dependency local-GPU + frontier hybrid inference compiler, SQLite Hybrid-RRF RAG store, and OpenAI-compatible proxy."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [
+  {name = "Hybrid Brigade Contributors"}
+]
+keywords = ["llm", "inference-compiler", "local-ai", "llama.cpp", "rag", "openai-proxy"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.scripts]
+hybrid-brigade = "hybrid_brigade.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
