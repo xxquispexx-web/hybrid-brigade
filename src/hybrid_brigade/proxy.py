@@ -4,7 +4,7 @@ Hardened for production/SDK compatibility:
   - Strict model allowlist (`VIRTUAL_MODELS`) returning HTTP `404` on unknown models (typos never leak to cloud).
   - Full OpenAI SSE streaming (`stream: true` -> `chat.completion.chunk` + `data: [DONE]`).
   - Proper multi-turn chat extraction (last `user` turn = active task; prior turns labeled by role; rejects unsupported `tools`/`response_format`/`image_url` with `400`).
-  - Security controls: requires Bearer token (`hmac.compare_digest`) for non-loopback binds, validates `Content-Type`, rejects `Transfer-Encoding` (`411`), allowlists `Host`, blocks cross-origin browser requests (`Origin`), sets `Connection: close` on early errors, enforces socket timeout (`30s`) and concurrency cap (`BoundedSemaphore(8)` -> `429`), and never leaks raw internal exceptions.
+  - Security controls: requires Bearer token (`hmac.compare_digest`) for non-loopback binds, validates `Content-Type`, rejects `Transfer-Encoding` (`411`), allowlists `Host` (including bracketed IPv6 `[::1]`), blocks cross-origin browser requests (`Origin`), sets `Connection: close` on early errors, maps upstream `401`/`403` to `502`, enforces socket timeout (`30s`) and concurrency cap (`BoundedSemaphore(8)` -> `429`), and never leaks raw internal exceptions.
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import pathlib
+import socket
 import threading
 import time
 import uuid
@@ -21,7 +22,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Sequence
 
 from . import __version__
-from .pipeline import HybridConfig, run_hybrid_pipeline
+from .compiler import PrivacyFirewallError
+from .pipeline import CloudClientLike, HybridConfig, run_hybrid_pipeline
 from .router import OpenAICompatClient, UpstreamError, select_role_model
 
 logger = logging.getLogger("hybrid_brigade.proxy")
@@ -32,6 +34,15 @@ VIRTUAL_MODELS = (
     "hybrid-brigade-local",
 )
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _parse_host_header(raw_host: str) -> str:
+    """Normalize HTTP Host header (strips optional port for both IPv4/hostnames and bracketed IPv6 `[::1]:8787`)."""
+    h = raw_host.strip().lower()
+    if h.startswith("["):
+        end = h.find("]")
+        return h[: end + 1] if end != -1 else h
+    return h.rsplit(":", 1)[0] if ":" in h else h
 
 
 def _extract_prompt_and_docs(messages: list[dict[str, Any]]) -> tuple[str, list[tuple[pathlib.Path, str]]]:
@@ -103,13 +114,17 @@ class _SecureThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
 
 
+class _SecureThreadingHTTPServerV6(_SecureThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
 def create_proxy_server(
     host: str,
     port: int,
     config: HybridConfig,
     *,
     local_client: OpenAICompatClient | None = None,
-    cloud_client: OpenAICompatClient | None = None,
+    cloud_client: CloudClientLike | None = None,
     auth_token: str | None = None,
     allowed_hosts: Sequence[str] | None = None,
     max_concurrency: int = 8,
@@ -123,13 +138,13 @@ def create_proxy_server(
         )
 
     sem = threading.BoundedSemaphore(max(1, max_concurrency))
-    # P1-3 fix: wildcard binds (which already mandate Bearer auth) accept `--allowed-host` or any Host if unspecified
     if allowed_hosts:
-        host_allowlist: set[str] | None = {h.strip().lower() for h in allowed_hosts if h.strip()} | {"localhost", "127.0.0.1", "[::1]"}
+        host_allowlist: set[str] | None = {h.strip().lower() for h in allowed_hosts if h.strip()} | {"localhost", "127.0.0.1", "[::1]", "::1"}
     elif is_wildcard:
         host_allowlist = None
     else:
-        host_allowlist = {host.lower(), "localhost", "127.0.0.1", "[::1]"}
+        norm_host = f"[{host.lower()}]" if (":" in host and not host.startswith("[")) else host.lower()
+        host_allowlist = {norm_host, host.lower(), "localhost", "127.0.0.1", "[::1]", "::1"}
 
     class _Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -194,8 +209,7 @@ def create_proxy_server(
 
         def _check_security(self) -> bool:
             if host_allowlist is not None:
-                host_hdr = (self.headers.get("Host") or "").strip().lower()
-                host_only = host_hdr.rsplit(":", 1)[0] if (":" in host_hdr and not host_hdr.startswith("[")) else host_hdr
+                host_only = _parse_host_header(self.headers.get("Host") or "")
                 if host_only and host_only not in host_allowlist:
                     self._send_json(403, {"error": {"message": "Forbidden Host header", "type": "security_error"}}, close_conn=True)
                     return False
@@ -299,8 +313,8 @@ def create_proxy_server(
                     self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
                     return
 
-                req_max_tokens = body.get("max_tokens")
-                eff_max_tokens = int(req_max_tokens) if isinstance(req_max_tokens, int) and 64 <= req_max_tokens <= 32768 else config.max_tokens
+                req_max_tokens = body.get("max_tokens") or body.get("max_completion_tokens")
+                eff_max_tokens = int(req_max_tokens) if isinstance(req_max_tokens, int) and 1 <= req_max_tokens <= 32768 else config.max_tokens
                 want_stream = bool(body.get("stream", False))
 
                 try:
@@ -313,7 +327,6 @@ def create_proxy_server(
                         out_text = text
                         v_status = "local-only"
                     else:
-                        # Default serve to keep_warm=True (P1-4) so concurrent proxy requests never thrash GPU weights
                         run_cfg = dataclasses.replace(
                             config,
                             max_tokens=eff_max_tokens,
@@ -324,11 +337,12 @@ def create_proxy_server(
                         out_text = res.content
                         metrics = res.metrics
                         v_status = res.verification_status
-                except PermissionError as exc:
+                except PrivacyFirewallError as exc:
                     self._send_json(403, {"error": {"message": str(exc), "type": "privacy_firewall_error"}})
                     return
                 except UpstreamError as exc:
-                    code = exc.status_code if 400 <= exc.status_code < 600 else 502
+                    # Never masquerade upstream 401/403 as a proxy client authentication failure
+                    code = 502 if exc.status_code in (401, 403) else (exc.status_code if 400 <= exc.status_code < 600 else 502)
                     logger.warning("Proxy upstream failure [%s]: %s", req_id, exc)
                     self._send_json(code, {"error": {"message": f"Upstream model error (request_id={req_id})", "type": "upstream_error"}})
                     return
@@ -363,4 +377,5 @@ def create_proxy_server(
             finally:
                 sem.release()
 
-    return _SecureThreadingHTTPServer((host, port), _Handler)
+    server_cls = _SecureThreadingHTTPServerV6 if ":" in host else _SecureThreadingHTTPServer
+    return server_cls((host, port), _Handler)
