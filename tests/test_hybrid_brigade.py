@@ -142,6 +142,9 @@ class TestHybridBrigade(unittest.TestCase):
             if not fp.is_file():
                 continue
             rel = fp.relative_to(REPO_ROOT)
+            # Tool caches (.ruff_cache, .mypy_cache, ...) hold absolute local paths and are never committed.
+            if any(part.startswith(".") and part != ".github" for part in rel.parts[:-1]):
+                continue
             if any(part in skip_parts or part.endswith(".egg-info") for part in rel.parts):
                 continue
             scanned += 1
