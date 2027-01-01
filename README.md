@@ -1,6 +1,6 @@
 # Hybrid Brigade
 
-[![CI](https://github.com/xxquispexx-web/hybrid-brigade/actions/workflows/ci.yml/badge.svg)](https://github.com/xxquispexx-web/hybrid-brigade/actions/workflows/ci.yml)
+[![CI](https://github.com/myntstudios/hybrid-brigade/actions/workflows/ci.yml/badge.svg)](https://github.com/myntstudios/hybrid-brigade/actions/workflows/ci.yml)
 
 Hybrid Brigade answers questions about large documents using a local model and a cloud model together. The local model shrinks big inputs and checks the answer. The cloud model writes it. That keeps most of a large file off the cloud bill.
 
